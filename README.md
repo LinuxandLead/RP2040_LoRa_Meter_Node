@@ -5,6 +5,8 @@
 
 **[🇸🇰 Slovenská verzia dokumentácie (README_SK.md)](README_SK.md)**
 
+![Development Prototype — RAK7248 Gateway & Waveshare RP2040-LoRa Node](images/dev-prototype.jpg)
+
 An industrial-grade, open-source **LoRaWAN Class C** telemetry and control node built on the **Waveshare RP2040-LoRa (SX1262)** module and a **32 KB I²C FRAM (MB85RC256V)** non-volatile memory. Designed for DIN-rail installation inside electrical distribution cabinets, it reads active energy (`kWh`) and power factor (`cos φ`) over **RS485 Modbus RTU** and provides real-time remote control of **8 relay channels**.
 
 > [!WARNING]

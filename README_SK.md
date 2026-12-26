@@ -5,6 +5,9 @@
 
 **[🇬🇧 English documentation (README.md)](README.md)**
 
+![Development Prototype — RAK7248 Gateway & Waveshare RP2040-LoRa Node](images/dev-prototype.jpg)
+
+
 Priemyselný, plne otvorený **LoRaWAN Class C** telemetrický a riadiaci uzol postavený na module **Waveshare RP2040-LoRa (SX1262)** a energeticky nezávislej pamäti **32 KB I²C FRAM (MB85RC256V)**. Zariadenie je navrhnuté na montáž na DIN lištu do elektrických rozvádzačov — vyčítava činnú energiu (`kWh`) a účinník (`cos φ`) zo zbernice **RS485 Modbus RTU** a umožňuje okamžité diaľkové spínanie **8 reléových výstupov**.
 
 > [!WARNING]

@@ -1,3 +1,6 @@
+![Status: Under Active Development](https://shields.io)
+
+
 # Priemyselný LoRaWAN Class C uzol — RS485 elektromer + 8× relé + FRAM
 
 **[🇬🇧 English documentation (README.md)](README.md)**

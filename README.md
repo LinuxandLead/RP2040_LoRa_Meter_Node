@@ -1,3 +1,6 @@
+![Status: Under Active Development](https://shields.io)
+
+
 # Industrial LoRaWAN Class C Node — RS485 Energy Meter + 8× Relay + FRAM
 
 **[🇸🇰 Slovenská verzia dokumentácie (README_SK.md)](README_SK.md)**

@@ -22,9 +22,9 @@
 // #define FRAM_STRESS_TEST_DEBUG     // Odkomentuj len pre Watchdog crash stress-test FRAM pamäte
 
 // Výber spôsobu čítania elektromera po RS485 (odkomentuj práve jeden):
-//#define CITANIE_SIMULACIA             // Testovací režim bez elektromera (odošle 77.77 kWh na FPort 1/10)
+#define CITANIE_SIMULACIA             // Testovací režim bez elektromera (odošle 77.77 kWh na FPort 1/10)
 // #define CITANIE_IEEE754            // Priame čítanie IEEE-754 Float32 (2 registre, napr. Eastron SDM)
-#define CITANIE_VZOREC             // Výpočet zo surových celočíselných registrov (napr. Chint/Orno)
+//#define CITANIE_VZOREC             // Výpočet zo surových celočíselných registrov (napr. Chint/Orno)
 
 // ============================================================================
 // 2. MODBUS, LORAWAN A INTERVALOVÉ NASTAVENIA
@@ -37,7 +37,7 @@
 #define MODBUS_REG_COSPHI       0x001E    // Register účinníka cos(phi)
 #define MODBUS_FLOAT_WORD_SWAP  false     // true = prehodí poradie 16-bit slov vo Float32
 
-#define UPLINK_INTERVAL_MS      600000UL  // 15 minút (900 000 ms) pravidelný odpočet
+#define UPLINK_INTERVAL_MS      900000UL  // 15 minút (900 000 ms) pravidelný odpočet
 #define COSPHI_ALARM_THRESHOLD  0.75f     // Prah nízkeho účinníka cos(phi) -> FPort 10 + 24h alarm 0x30
 #define POWER_MIN_FOR_ALARM_W   50.0f     // Minimálny odber [W], aby sa vyhodnocoval účinník
 

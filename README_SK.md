@@ -1,4 +1,4 @@
-![Status: Under Active Development](https://shields.io)
+![Status: Under Active Development](https://img.shields.io/badge/status-under%20active%20development-orange)
 
 
 # Priemyselný LoRaWAN Class C uzol — RS485 elektromer + 8× relé + FRAM
@@ -63,6 +63,17 @@ Prepínače sa načítavajú **iba pri štarte**. Po zmene polohy uzol reštartu
 - SW4: OFF = ABP, ON = OTAA
 
 Výstupný výkon je `14 + kompenzácia` dBm (14–21 dBm). Predpokladá sa anténa do cca 2 dBi. Pri väčšom zisku nastavenie zníž, aby si dodržal limity EU868.
+
+| SW1 (+1 dB) | SW2 (+2 dB) | SW3 (+4 dB) | Kompenzácia | Výkon TX |
+|:---:|:---:|:---:|:---:|:---:|
+| OFF | OFF | OFF | 0 dB | 14 dBm |
+| ON | OFF | OFF | 1 dB | 15 dBm |
+| OFF | ON | OFF | 2 dB | 16 dBm |
+| ON | ON | OFF | 3 dB | 17 dBm |
+| OFF | OFF | ON | 4 dB | 18 dBm |
+| ON | OFF | ON | 5 dB | 19 dBm |
+| OFF | ON | ON | 6 dB | 20 dBm |
+| ON | ON | ON | 7 dB | 21 dBm |
 
 ### Servisná LED
 

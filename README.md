@@ -1,4 +1,4 @@
-![Status: Under Active Development](https://shields.io)
+![Status: Under Active Development](https://img.shields.io/badge/status-under%20active%20development-orange)
 
 
 # Industrial LoRaWAN Class C Node — RS485 Energy Meter + 8× Relay + FRAM
@@ -62,6 +62,17 @@ DIP switches are read **only at startup**. Restart the node after changing them.
 - SW4: OFF = ABP, ON = OTAA
 
 TX power is `14 + compensation` dBm (14–21 dBm). This assumes an antenna of up to about 2 dBi. With a higher gain antenna, reduce the setting to stay within the EU868 limits.
+
+| SW1 (+1 dB) | SW2 (+2 dB) | SW3 (+4 dB) | Compensation | TX power |
+|:---:|:---:|:---:|:---:|:---:|
+| OFF | OFF | OFF | 0 dB | 14 dBm |
+| ON | OFF | OFF | 1 dB | 15 dBm |
+| OFF | ON | OFF | 2 dB | 16 dBm |
+| ON | ON | OFF | 3 dB | 17 dBm |
+| OFF | OFF | ON | 4 dB | 18 dBm |
+| ON | OFF | ON | 5 dB | 19 dBm |
+| OFF | ON | ON | 6 dB | 20 dBm |
+| ON | ON | ON | 7 dB | 21 dBm |
 
 ### Service LED
 

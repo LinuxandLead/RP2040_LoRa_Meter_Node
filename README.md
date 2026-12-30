@@ -24,8 +24,9 @@ An industrial-grade, open-source **LoRaWAN Class C** telemetry and control node 
 * **Dual Hardware Edition Auto-Detection (`GP26`):**
   * **Standard Edition (`GP26 = HIGH`):** Drives 8 non-latching relays or status LEDs directly via `ULN2803A` (`GP2, GP3, GP6–GP11`).
   * **Industry Edition (`GP26 = LOW` via `6.8 kΩ` pull-down):** Drives 8 **bistable (latching) 3 V relays** (e.g., *Omron G6KU-2F-Y 3VDC*) via `SPI0` + `2× 74HC595` shift registers + `4× TC1508S` dual H-bridges with sequential 20 ms pulsing (`~35 mA` peak) and zero holding current.
+* **Replay Protection & Safe Command Handling:** Every Class C downlink is saved to FRAM (session counters + relay mask) *before* the relays are switched, so a downlink cannot be replayed after a reboot. After each restored session `FCntUp` is advanced by a reserve of 3 to cover a reset during RX1/RX2.
 * **Zero-Touch Cryptographic Provisioning (`FIPS-197 AES-128`):** Derives unique `DevEUI`, `DevAddr`, `NwkSKey`, `AppSKey`, and `AppKey` from the RP2040's silicon 64-bit unique ID (`ID64`). Keys are never printed automatically—only on explicit request (`FFRST` button at boot, or `KEYS` in debug mode). Custom keys can be stored in FRAM instead.
-* **Supply Rail Diagnostics & Airtime Protection:** Monitors `5 V` (`VSYS`) via `GP27`, protects relays during undervoltage (`< 4.10 V`), reports degraded operation on `FPort 10`, and suppresses immediate boot uplinks after Watchdog resets (`!watchdog_enable_caused_reboot()`).
+* **Supply Rail Diagnostics & Airtime Protection:** Monitors `5 V` (`VSYS`) via `GP27`, protects relays during undervoltage (relays are released below `4.10 V` and switched on again only at `VSYS ≥ 4.58 V`; a relay command received during undervoltage is stored and executed after recovery, flag `relays_pending`), reports degraded operation on `FPort 10`, and suppresses immediate boot uplinks after Watchdog resets (`!watchdog_enable_caused_reboot()`).
 
 ## Electrical Safety & Isolation Notice
 
@@ -42,11 +43,11 @@ An industrial-grade, open-source **LoRaWAN Class C** telemetry and control node 
 | **SX1262 NRST / ANT_SW** | `GP23` / `GP17` | Output | Internal radio reset & RF switch |
 | **SX1262 SCK / MOSI / MISO** | `GP14` / `GP15` / `GP24` | SPI1 | Internal `SPI1` bus |
 | **RS485 UART0 TX / RX** | `GP0` / `GP1` | UART0 | Auto-direction isolated RS485 transceiver |
-| **FRAM I²C0 SDA / SCL** | `GP4` / `GP5` | I2C0 | `MB85RC256V` (`0x50`, 400 kHz, `6.8 kΩ` pull-ups) |
+| **FRAM I²C0 SDA / SCL** | `GP4` / `GP5` | I2C0 | `MB85RC256V` (`0x50`, 400 kHz, `10 kΩ` pull-ups) |
 | **FRAM Write-Protect (`WP`)** | `GP22` | Output | External `10 kΩ` pull-up to `3V3` (`HIGH` = locked) |
 | **Standard Relays 1–8** | `GP2, 3, 6, 7, 8, 9, 10, 11` | Output | `ULN2803A` Darlington sink driver (`Standard Edition`) |
 | **Industry SPI0 (`74HC595`)** | `GP2` (SCK), `GP3` (MOSI) | SPI0 | Shift register clock & data (`Industry Edition`) |
-| **Industry Latch / `/OE`** | `GP6` (RCLK), `GP7` (`/OE`) | Output | `GP7` has external `6.8 kΩ` pull-up (`HIGH` = Hi-Z) |
+| **Industry Latch / `/OE`** | `GP6` (RCLK), `GP7` (`/OE`) | Output | `GP7` has external `10 kΩ` pull-up (`HIGH` = Hi-Z) |
 | **DIP Switch 1–3 (Coax Loss)** | `GP12`, `GP19`, `GP20` | Input | External `10 kΩ` pull-ups (`LOW` = ON, TX power `14 + 0–7 dBm`) |
 | **DIP Switch 4 (Activation)** | `GP21` | Input | `HIGH` (OFF) = **ABP**, `LOW` (ON) = **OTAA** |
 | **Hardware Edition Detect** | `GP26` | Input | Floating/`HIGH` = **Standard**, `LOW` (`6.8 kΩ` PD) = **Industry** |
@@ -88,7 +89,7 @@ The on-board LED of the module (`GP25`) is used in both editions. It does not sw
 | **`3`** | `2 Bytes` | `[ErrorCode, SubCode]` | **Diagnostic Fault Report:** Meter faults on each failed reading; FRAM, supply and `cos φ` max. once per 24 h |
 | **`4`** | `9 Bytes` | `[Vsys_dV, Flags, RelayMask, SlotInfo, Coax_dB, LastErr, CosPhi_pct, Pwr_Hi, Pwr_Lo]` | **Extended Node & Load Status:** Reply to `D001` or relay confirmation |
 | **`11`** | `9 Bytes` | `3× int24 BE` (`lat, lon, alt`) | **GPS Position:** after start, once per 24 h, on `D002` or after a change |
-| **`10`** | `4 Bytes` | `Float32 BE` (`total_kwh`) | **Degraded Telemetry:** Meter reading while node has active warning or `cos φ < 0.75` |
+| **`10`** | `4 Bytes` | `Float32 BE` (`total_kwh`) | **Degraded Telemetry:** Meter reading while node has active warning, `cos φ < 0.75` or debug mode is active |
 
 ### FPort 3: `[ErrorCode, SubCode]`
 
@@ -100,7 +101,7 @@ The on-board LED of the module (`GP25`) is used in both editions. It does not sw
 | `0x04` | `0x00` | MODBUS_INVALID_VALUE | NaN, Inf or out of range (IEEE754 mode) |
 | `0x10` | `0x00` | FRAM_I2C_ERROR | FRAM I2C communication failed |
 | `0x11` | `0x00` | FRAM_VERIFY_ERROR | Read-back check failed |
-| `0x20` | volts × 10 | POWER_UNDERVOLTAGE | 5 V rail below 4.50 V |
+| `0x20` | volts × 10 | POWER_UNDERVOLTAGE | 5 V rail below 4.50 V (once per outage; also sent when the rail does not recover within 60 s) |
 | `0x21` | volts × 10 | POWER_OVERVOLTAGE | 5 V rail above 5.40 V |
 | `0x30` | cos φ × 100 | LOW_POWER_FACTOR | cos φ below 0.75 with load above 50 W |
 
@@ -109,8 +110,8 @@ The on-board LED of the module (`GP25`) is used in both editions. It does not sw
 | Byte | JSON key | Meaning |
 |---|---|---|
 | 0 | `vsys_min_v` | Minimum VSYS, value / 10 |
-| 1 | flags | bit 0 `fram_ok`, 1 `rs485_ok`, 2 `power_ok`, 3 `edition` (1 = Industry), 4 `activation` (1 = OTAA), 5 `cosphi_ok`, 6 `debug_mode` |
-| 2 | `relay_mask` | Relay states, bit 0 = relay 1 |
+| 1 | flags | bit 0 `fram_ok`, 1 `rs485_ok`, 2 `power_ok`, 3 `edition` (1 = Industry), 4 `activation` (1 = OTAA), 5 `cosphi_ok`, 6 `debug_mode`, 7 `relays_pending` (relay mask requested but relays not yet switched because of undervoltage) |
+| 2 | `relay_mask` | Requested relay states, bit 0 = relay 1 (physically switched only when `relays_pending` = 0) |
 | 3 | `fram_slot`, `fram_round` | bits 0–5 slot (0–62), bit 7 round |
 | 4 | `coax_comp_db` | 0–7 dB |
 | 5 | `last_error` | Last error code, 0 = none |
@@ -145,7 +146,7 @@ Three signed 24-bit BE values: latitude (0.0001°), longitude (0.0001°), altitu
 
 ## FFRST button
 
-**At power-up:** pressing the button prints the provisioning keys on USB serial. Holding it for more than 2 s also resets the session (session ring and DevNonce). Custom keys and GPS are kept. After a reset, flush the OTAA DevNonces in ChirpStack, or reactivate an ABP device.
+**At power-up:** pressing the button prints the provisioning keys on USB serial. Holding it for more than 2 s also resets the session (session ring, slots `#0–#62`). The DevNonce (slot `#63`), custom keys and GPS are kept, so an OTAA node can join again without flushing the DevNonces in ChirpStack. After a reset of an ABP device, reactivate it in ChirpStack. To also wipe the DevNonce, compile with `#define FFRST_WIPE_DEVNONCE`; in that case flush the OTAA DevNonces in ChirpStack.
 
 **While running:** hold for 10 s to toggle debug mode. The LED blinks 2× on entry and 3× on exit, and a status is sent on FPort 4. Debug mode has no timeout.
 

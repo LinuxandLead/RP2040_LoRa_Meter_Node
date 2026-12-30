@@ -20,11 +20,27 @@ static uint8_t classCDlBuf[DL_BUF_SIZE]; // asynchrónny Class C downlink
 #define FCNT_BOOT_RESERVE 3UL
 #endif
 
-// Prahy napájania relé
+// Prahy napájania (všetky sa dajú prepísať v .ino PRED #include záložiek)
+#ifndef RELAY_VSYS_ON_MIN
 #define RELAY_VSYS_ON_MIN     4.58f   // zopnutie relé (priemer 16 vzoriek)
-#define UV_CRITICAL_V         4.10f
-#define UV_RECOVER_V          4.50f
+#endif
+#ifndef UV_CRITICAL_V
+#define UV_CRITICAL_V         4.10f   // kritický pokles -> vypnutie cievok
+#endif
+#ifndef UV_RECOVER_V
+#define UV_RECOVER_V          4.50f   // zotavenie po kritickom poklese
+#endif
 #define UV_WAIT_TIMEOUT_MS    60000UL // [AUDIT V2] max. blokovanie čakania na zotavenie
+// [AUDIT P1] Prahy zdravia napájania (rozhodujú FPort 1 vs. FPort 10)
+#ifndef VSYS_WARN_LOW_V
+#define VSYS_WARN_LOW_V       4.50f   // pod týmto prahom -> powerHealthy = false
+#endif
+#ifndef VSYS_OK_LOW_V
+#define VSYS_OK_LOW_V         4.58f   // od tohto prahu -> powerHealthy = true (hysterézia)
+#endif
+#ifndef VSYS_BOOT_MIN_V
+#define VSYS_BOOT_MIN_V       4.45f   // prah zopnutia relé pri štarte
+#endif
 
 uint8_t errQ[4][2];
 uint8_t errN = 0;
@@ -599,7 +615,7 @@ void setup() {
   }
 
   float bootVsys = measureVsysFiltered(32, true);
-  if (bootVsys >= 4.45f) {
+  if (bootVsys >= VSYS_BOOT_MIN_V) {  // [AUDIT P1]
 #ifdef TEST_RELAYS_ON_BOOT
     if (!watchdog_caused_reboot()) {
       for (uint8_t i = 1; i <= 8; i++) {
@@ -617,7 +633,7 @@ void setup() {
     powerHealthy = false;
     currentRelayMask = restoredRelays;
     relaysPending = true;
-    DBG_PRINTF("[POWER WARN] Nizke napajanie pri starte (%.2f V) -> rele cakaju na >= 4.58 V!\n", bootVsys);
+    DBG_PRINTF("[POWER WARN] Nizke napajanie pri starte (%.2f V) -> rele cakaju na >= %.2f V!\n", bootVsys, RELAY_VSYS_ON_MIN);
   }
 
   Serial1.setTX(RS485_TX_PIN);
@@ -797,20 +813,23 @@ void loop() {
     bool runDailyDiag = (++dailyDiagCounter >= DAILY_DIAG_CYCLES);
     if (runDailyDiag) dailyDiagCounter = 0;
 
-    // Kontrola zdravia napájania, FRAM a GPS reportu (raz za 24 hodín)
-    if (runDailyDiag) {
-      float vMin = measureVsysFiltered(32, true);
-      uint8_t vDeci = (uint8_t)constrain((int)roundf(vMin * 10.0f), 0, 255);
-      if (vMin < 4.50f) {
-        powerHealthy = false;
-        queueError(0x20, vDeci);
-      } else if (vMin > 5.40f) {
-        powerHealthy = false;
-        queueError(0x21, vDeci);
-      } else if (vMin >= 4.58f && vMin <= 5.32f) {
-        powerHealthy = true;
-      }
+    // [AUDIT P1] Zdravie napájania sa vyhodnocuje pri KAŽDOM odpočte (nie raz za 24 h),
+    // inak by krátky pokles poslal všetky odpočty na FPort 10 na celý deň.
+    // Chybový report 0x20/0x21 sa naďalej posiela len pri dennej diagnostike.
+    float vMin = measureVsysFiltered(32, true);
+    uint8_t vDeci = (uint8_t)constrain((int)roundf(vMin * 10.0f), 0, 255);
+    if (vMin < VSYS_WARN_LOW_V) {
+      powerHealthy = false;
+      if (runDailyDiag) queueError(0x20, vDeci);
+    } else if (vMin > 5.40f) {
+      powerHealthy = false;
+      if (runDailyDiag) queueError(0x21, vDeci);
+    } else if (vMin >= VSYS_OK_LOW_V && vMin <= 5.32f) {
+      powerHealthy = true;
+    }
 
+    // Kontrola FRAM a GPS reportu (raz za 24 hodín)
+    if (runDailyDiag) {
       if (!framHealthy) {
         queueError(lastErrorCode != 0 ? lastErrorCode : 0x10, 0x00);
       }

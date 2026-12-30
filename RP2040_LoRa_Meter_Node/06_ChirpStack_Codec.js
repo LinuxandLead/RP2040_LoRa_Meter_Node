@@ -72,6 +72,7 @@ function decodeUplink(input) {
         activation: (f & 0x10) ? "OTAA" : "ABP",
         cosphi_ok: (f & 0x20) !== 0,
         debug_mode: (f & 0x40) !== 0,
+        relays_pending: (f & 0x80) !== 0,  // [AUDIT N1] relay_mask je požadovaná, relé ešte nezopnuté (podpätie)
         relay_mask: b[2],
         fram_slot: b[3] & 0x3F,
         fram_round: (b[3] & 0x80) ? "NEPARNE" : "PARNE",

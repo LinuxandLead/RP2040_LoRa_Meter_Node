@@ -6,6 +6,26 @@ uint32_t statusAckDueMs = 0;
 bool pendingGpsSend = false;
 uint32_t gpsSendDueMs = 0;
 
+// [AUDIT K1] Overené v RadioLib 8.0.0 (LoRaWAN.cpp, parseDownlink): *lenDown sa na vstupe NEčíta
+// ako kapacita, knižnica urobí memcpy(data, payload, payLen) s payLen až 242 B
+// (RADIOLIB_LORAWAN_MAX_PAYLOAD_SIZE). Buffer preto musí mať aspoň túto veľkosť.
+#define DL_BUF_SIZE 256
+static_assert(DL_BUF_SIZE > RADIOLIB_LORAWAN_MAX_PAYLOAD_SIZE, "DL_BUF_SIZE je mensi ako max. LoRaWAN payload");
+static uint8_t txDlBuf[DL_BUF_SIZE];     // downlink v RX1/RX2 po uplinku
+static uint8_t classCDlBuf[DL_BUF_SIZE]; // asynchrónny Class C downlink
+
+// [AUDIT K2] Rezerva FCntUp pri každej obnovenej relácii (pokryje reset počas RX1/RX2,
+// t.j. medzi odvysielaním rámca a volaním saveSessionBuffer() v RadioLib)
+#ifndef FCNT_BOOT_RESERVE
+#define FCNT_BOOT_RESERVE 3UL
+#endif
+
+// Prahy napájania relé
+#define RELAY_VSYS_ON_MIN     4.58f   // zopnutie relé (priemer 16 vzoriek)
+#define UV_CRITICAL_V         4.10f
+#define UV_RECOVER_V          4.50f
+#define UV_WAIT_TIMEOUT_MS    60000UL // [AUDIT V2] max. blokovanie čakania na zotavenie
+
 uint8_t errQ[4][2];
 uint8_t errN = 0;
 
@@ -258,8 +278,8 @@ bool sendGpsLocationFPort11() {
   payload[7] = (uint8_t)((alt24 >> 8) & 0xFF);
   payload[8] = (uint8_t)(alt24 & 0xFF);
 
-  uint8_t dlBuf[64];
-  size_t dlLen = sizeof(dlBuf);
+  uint8_t* dlBuf = txDlBuf;
+  size_t dlLen = DL_BUF_SIZE;
   LoRaWANEvent_t upEvt, dlEvt;
 
   watchdog_update();
@@ -268,10 +288,10 @@ bool sendGpsLocationFPort11() {
   isRadioTxActive = false;
   watchdog_update();
 
+  framSaveNext(currentRelayMask);  // [AUDIT K2] uložiť aj pri chybe (RadioLib po chybe TX zvýši FCntUp a volá storeS)
   if (state >= RADIOLIB_ERR_NONE) {
     DBG_PRINTF("[TX GPS FPort 11 OK] FCntUp=%lu (Lat=%.6f, Lon=%.6f, Alt=%dm)\n",
                (unsigned long)node.getFCntUp(), nodeCfg.gpsLat, nodeCfg.gpsLon, nodeCfg.gpsAlt);
-    framSaveNext(currentRelayMask);
     if (state > 0 && dlLen > 0) {
       processDownlink(dlBuf, dlLen, dlEvt.fPort);
     }
@@ -295,6 +315,7 @@ bool sendStatusReportFPort4() {
   if (isOtaaMode) flags |= (1 << 4);
   if (cosPhiHealthy) flags |= (1 << 5);
   if (debugModeActive) flags |= (1 << 6);  // Bit 6: Indikácia aktívneho DEBUG režimu pre LNS
+  if (relaysPending) flags |= (1 << 7);    // [AUDIT N1] Bit 7: maska je požadovaná, relé zatiaľ NEZOPNUTÉ
   payload[1] = flags;
 
   payload[2] = currentRelayMask;
@@ -308,8 +329,8 @@ bool sendStatusReportFPort4() {
   payload[7] = (uint8_t)((pwrU16 >> 8) & 0xFF);
   payload[8] = (uint8_t)(pwrU16 & 0xFF);
 
-  uint8_t dlBuf[64];
-  size_t dlLen = sizeof(dlBuf);
+  uint8_t* dlBuf = txDlBuf;
+  size_t dlLen = DL_BUF_SIZE;
   LoRaWANEvent_t upEvt, dlEvt;
 
   watchdog_update();
@@ -318,10 +339,10 @@ bool sendStatusReportFPort4() {
   isRadioTxActive = false;
   watchdog_update();
 
+  framSaveNext(currentRelayMask);  // [AUDIT K2]
   if (state >= RADIOLIB_ERR_NONE) {
     DBG_PRINTF("[TX STATUS FPort 4 OK] FCntUp=%lu (Debug=%u)\n",
                (unsigned long)node.getFCntUp(), debugModeActive ? 1 : 0);
-    framSaveNext(currentRelayMask);
     if (state > 0 && dlLen > 0) {
       processDownlink(dlBuf, dlLen, dlEvt.fPort);
     }
@@ -330,6 +351,22 @@ bool sendStatusReportFPort4() {
 
   DBG_PRINTF("[TX STATUS FPort 4 ODLOZENY] RadioLib kod=%d (DutyCycle/TX)\n", state);
   return false;
+}
+
+// [AUDIT V1 + S5] Príkaz na relé: najprv perzistencia do FRAM, potom zopnutie
+// a iba pri dostatočnom napätí (inak relaysPending -> zopne slučka po zotavení).
+void applyRelayCommand(uint8_t newMask) {
+  currentRelayMask = newMask;
+  framSaveNext(newMask);
+  float v = measureVsysFiltered(16, false);
+  if (v >= RELAY_VSYS_ON_MIN) {
+    setRelaysMask(newMask);
+    relaysPending = false;
+  } else {
+    relaysPending = true;
+    DBG_PRINTF("[POWER WARN] Prikaz na rele odlozeny, VSYS=%.2f V < %.2f V\n", v, RELAY_VSYS_ON_MIN);
+  }
+  scheduleStatusAck(2500UL);
 }
 
 void processDownlink(const uint8_t* data, size_t len, uint8_t fport) {
@@ -383,32 +420,24 @@ void processDownlink(const uint8_t* data, size_t len, uint8_t fport) {
   }
 
   if (len >= 2 && data[0] == 0xAF) {
-    setRelaysMask(data[1]);
-    relaysPending = false;
-    framSaveNext(currentRelayMask);
-    scheduleStatusAck(2500UL);
+    applyRelayCommand(data[1]);
     return;
   }
 
   if (len >= 2 && data[0] >= 0xA1 && data[0] <= 0xA8) {
     uint8_t relayIdx = (data[0] - 0xA1) + 1;
+    uint8_t bit = (uint8_t)(1U << (relayIdx - 1));
     if (data[1] == 0x01 || data[1] == data[0]) {
-      setSingleRelay(relayIdx, true);
-      relaysPending = false;
-      framSaveNext(currentRelayMask);
-      scheduleStatusAck(2500UL);
+      applyRelayCommand(currentRelayMask | bit);
     } else if (data[1] == 0x00) {
-      setSingleRelay(relayIdx, false);
-      relaysPending = false;
-      framSaveNext(currentRelayMask);
-      scheduleStatusAck(2500UL);
+      applyRelayCommand(currentRelayMask & (uint8_t)~bit);
     }
   }
 }
 
 void sendUplinkWithDownlinkCheck(const uint8_t* payload, size_t len, uint8_t fport) {
-  uint8_t dlBuf[64];
-  size_t dlLen = sizeof(dlBuf);
+  uint8_t* dlBuf = txDlBuf;
+  size_t dlLen = DL_BUF_SIZE;
   LoRaWANEvent_t upEvt, dlEvent;
 
   watchdog_update();
@@ -417,9 +446,9 @@ void sendUplinkWithDownlinkCheck(const uint8_t* payload, size_t len, uint8_t fpo
   isRadioTxActive = false;
   watchdog_update();
 
+  framSaveNext(currentRelayMask);  // [AUDIT K2]
   if (state >= RADIOLIB_ERR_NONE) {
     DBG_PRINTF("[TX OK] FPort=%u, FCntUp=%lu\n", fport, (unsigned long)node.getFCntUp());
-    framSaveNext(currentRelayMask);
     if (state > 0 && dlLen > 0) {
       processDownlink(dlBuf, dlLen, dlEvent.fPort);
     }
@@ -461,6 +490,24 @@ void checkDebugButton() {
     btnHoldHandled = false;
   }
 }
+// [AUDIT S2 + S3] Obsluha Class C downlinku (volá sa z loop() aj medzi Modbus čítaniami).
+// Overené v RadioLib 8.0.0: getDownlinkClassC() aktualizuje NFCntDown/AFCntDown, ale NEvolá
+// saveSessionBuffer() -> vynútime ho ručne, inak by po reštarte šlo zopakovať (replay) downlink.
+bool classCReady = false;
+void pollClassCDownlink() {
+  if (!classCReady) return;
+  size_t asyncLen = DL_BUF_SIZE;
+  LoRaWANEvent_t asyncEvt = { 0 };
+  int16_t dlSt = node.getDownlinkClassC(classCDlBuf, &asyncLen, &asyncEvt);
+  if (dlSt > 0) {                      // RADIOLIB_LORAWAN_RX_BC (3) = platný downlink
+    node.forceSaveSession();           // nové FCntDown -> sessBuf (storeS)
+    framSaveNext(currentRelayMask);    // sessBuf -> FRAM PRED vykonaním príkazu
+    if (asyncLen > 0 && asyncLen <= DL_BUF_SIZE) {
+      processDownlink(classCDlBuf, asyncLen, asyncEvt.fPort);
+    }
+  }
+}
+
 void setup() {
   pinMode(FRAM_WP_PIN, OUTPUT);
   digitalWrite(FRAM_WP_PIN, HIGH);
@@ -612,6 +659,7 @@ void setup() {
   node.setCallbackRestoreSession(restoreS);
   node.loadBuffers();
 
+  bool sessionRestored = false;
   if (isOtaaMode) {
     uint32_t backoffMs = 30000UL;
     while (true) {
@@ -627,6 +675,7 @@ void setup() {
         if (joinSt == RADIOLIB_LORAWAN_NEW_SESSION) {
           framSaveNext(currentRelayMask);
         }
+        sessionRestored = (joinSt == RADIOLIB_LORAWAN_SESSION_RESTORED);
         break;
       }
       DBG_PRINTF("[OTAA] Join zlyhal (%d), dalsi pokus za %lu s...\n", joinSt, (unsigned long)(backoffMs / 1000));
@@ -641,19 +690,26 @@ void setup() {
     }
   } else {
     int16_t abpSt = node.activateABP();
+    sessionRestored = (abpSt == RADIOLIB_LORAWAN_SESSION_RESTORED);
     DBG_PRINTF("[ABP] Aktivovane (%s), FCntUp=%lu\n",
                abpSt == RADIOLIB_LORAWAN_SESSION_RESTORED ? "OBNOVENA RELACIA" : "NOVA RELACIA",
                (unsigned long)node.getFCntUp());
   }
 
-  if (framCorruptedSlots > 0) {
+  // [AUDIT K2] Posun FCntUp pri KAŽDEJ obnovenej relácii (nielen pri poškodenom slote):
+  // reset počas RX1/RX2 nezanechá poškodený slot, ale FCntUp už bol odvysielaný.
+  if (sessionRestored || framCorruptedSlots > 0) {
     uint32_t oldFcnt = node.getFCntUp();
-    node.bumpFCntUp((uint32_t)framCorruptedSlots + 5UL);
-    DBG_PRINTF("[FRAM RECOVERY] Preruseny zapis (%u poskod. slotov) -> FCntUp posunuty z %lu na %lu\n",
+    uint32_t delta = FCNT_BOOT_RESERVE + (framCorruptedSlots > 0 ? ((uint32_t)framCorruptedSlots + 5UL) : 0UL);
+    node.bumpFCntUp(delta);
+    node.forceSaveSession();          // posun ihneď do sessBuf ...
+    framSaveNext(currentRelayMask);   // ... a do FRAM (aj pri opakovanom resete bez uplinku)
+    DBG_PRINTF("[FCNT RESERVE] Poskod. slotov=%u -> FCntUp posunuty z %lu na %lu\n",
                framCorruptedSlots, (unsigned long)oldFcnt, (unsigned long)node.getFCntUp());
   }
 
   node.setClass(RADIOLIB_LORAWAN_CLASS_C);
+  classCReady = true;
   randomSeed(analogRead(VSYS_ADC_PIN) ^ micros() ^ node.getFCntUp());
 
   if (firstBootReading && nodeCfg.gpsValid == 1) {
@@ -672,7 +728,7 @@ void loop() {
 
   // 1. Odolný Power-Fail strážca (< 4.10 V = kritický pokles): vypne cievky, nastaví relaysPending a čaká na zotavenie
   float vsysFiltered = measureVsysFiltered(16, false);
-  if (vsysFiltered < 4.10f && !isRadioTxActive) {
+  if (vsysFiltered < UV_CRITICAL_V && !isRadioTxActive) {
     if (++undervoltageHits >= 3) {
       if (!isIndustryEdition) {
         for (uint8_t i = 0; i < 8; i++) digitalWrite(RELAY_PINS[i], LOW);
@@ -681,10 +737,26 @@ void loop() {
       if (undervoltageHits == 3) {
         framSaveNext(currentRelayMask);
       }
-      while (measureVsysFiltered(16, false) < 4.50f) {
+      // [AUDIT V2] Čakanie s časovým limitom (napätie môže zostať v pásme 4.10–4.50 V)
+      uint32_t uvT0 = millis();
+      float vWait = measureVsysFiltered(16, false);
+      while (vWait < UV_RECOVER_V && (millis() - uvT0) < UV_WAIT_TIMEOUT_MS) {
         watchdog_update();
         delay(250);
+        vWait = measureVsysFiltered(16, false);
       }
+      static bool uvReported = false;
+      if (vWait >= UV_RECOVER_V) {
+        uvReported = false;
+      } else {
+        powerHealthy = false;
+        if (!uvReported) {
+          uvReported = true;
+          queueError(0x20, (uint8_t)constrain((int)roundf(vWait * 10.0f), 0, 255));
+        }
+        DBG_PRINTF("[POWER WARN] VSYS sa nezotavilo za %lu s (%.2f V)\n", UV_WAIT_TIMEOUT_MS / 1000UL, vWait);
+      }
+      vsysFiltered = vWait;  // aktuálna hodnota pre krok 1b (nie hodnota spred čakania)
       undervoltageHits = 0;
     }
   } else {
@@ -692,20 +764,14 @@ void loop() {
   }
 
   // 1b. Zopnutie odložených relé po zotavení napájania VSYS >= 4.58 V
-  if (relaysPending && vsysFiltered >= 4.58f) {
+  if (relaysPending && vsysFiltered >= RELAY_VSYS_ON_MIN) {
     setRelaysMask(currentRelayMask);
     relaysPending = false;
     DBG_PRINTLN("[POWER OK] Napajanie zotavene -> odlozene rele zopnute!");
   }
 
   // 2. Spracovanie prichádzajúcich Class C downlinkov v reálnom čase (iba z FPort 1)
-  uint8_t asyncDl[64] = { 0 };
-  size_t asyncLen = sizeof(asyncDl);
-  LoRaWANEvent_t asyncEvt = { 0 };
-  int16_t dlSt = node.getDownlinkClassC(asyncDl, &asyncLen, &asyncEvt);
-  if (dlSt > 0 && asyncLen > 0 && asyncLen < sizeof(asyncDl)) {
-    processDownlink(asyncDl, asyncLen, asyncEvt.fPort);
-  }
+  pollClassCDownlink();
 
   // 3. Odložené potvrdenie stavu relé / diagnostiky na FPort 4
   if (pendingStatusAck && (int32_t)(millis() - statusAckDueMs) >= 0) {

@@ -35,6 +35,13 @@ uint32_t currentSeq = 0;
 bool framHasValidData = false;
 uint32_t writesSinceBoot = 0;
 
+// [AUDIT K3] Zápisy sa už NEblokujú trvalo po jednej I2C chybe. Blokujú sa len vtedy,
+// ak sa pri štarte nepodarilo spoľahlivo prečítať FRAM (inak by zápis s nízkym seq
+// alebo nulovým DevNonce prepísal novšie dáta).
+bool framRingScanOk      = false;  // true = kruhový buffer bol pri štarte úspešne prečítaný
+bool framPersistReadOk   = false;  // true = slot #63 sa podarilo prečítať (aj keď bol prázdny)
+#define FRAM_IO_RETRIES 3
+
 void i2cBusRecovery(uint8_t sdaPin, uint8_t sclPin) {
   pinMode(sdaPin, INPUT_PULLUP);
   pinMode(sclPin, OUTPUT);
@@ -77,7 +84,7 @@ uint16_t calcBufferCRC(const uint8_t* ptr, size_t lenWithoutCrc) {
   return crc;
 }
 
-uint8_t framWriteBytes(uint16_t memAddr, const uint8_t* data, size_t len) {
+static uint8_t framWriteBytesOnce(uint16_t memAddr, const uint8_t* data, size_t len) {
   digitalWrite(FRAM_WP_PIN, LOW);
   delayMicroseconds(5);
 
@@ -99,7 +106,40 @@ uint8_t framWriteBytes(uint16_t memAddr, const uint8_t* data, size_t len) {
   return lastErr;
 }
 
+// [AUDIT K3] Obnova I2C zbernice po NACK/timeoute (ESD, rušenie od cievok relé)
+static void framI2cReinit() {
+  Wire.end();
+  i2cBusRecovery(FRAM_SDA_PIN, FRAM_SCL_PIN);
+  Wire.setSDA(FRAM_SDA_PIN);
+  Wire.setSCL(FRAM_SCL_PIN);
+  Wire.begin();
+  Wire.setClock(400000);
+  Wire.setTimeout(50);
+}
+
+uint8_t framWriteBytes(uint16_t memAddr, const uint8_t* data, size_t len) {
+  uint8_t err = 0;
+  for (uint8_t attempt = 0; attempt < FRAM_IO_RETRIES; attempt++) {
+    err = framWriteBytesOnce(memAddr, data, len);
+    if (err == 0) return 0;
+    DBG_PRINTF("[FRAM] Zapis zlyhal (err=%u), pokus %u/%u -> I2C recovery\n", err, attempt + 1, FRAM_IO_RETRIES);
+    framI2cReinit();
+    watchdog_update();
+  }
+  return err;
+}
+
+static bool framReadBytesOnce(uint16_t memAddr, uint8_t* buf, size_t len);
 bool framReadBytes(uint16_t memAddr, uint8_t* buf, size_t len) {
+  for (uint8_t attempt = 0; attempt < FRAM_IO_RETRIES; attempt++) {
+    if (framReadBytesOnce(memAddr, buf, len)) return true;
+    framI2cReinit();
+    watchdog_update();
+  }
+  return false;
+}
+
+static bool framReadBytesOnce(uint16_t memAddr, uint8_t* buf, size_t len) {
   size_t offset = 0;
   while (offset < len) {
     size_t chunk = min((size_t)32, len - offset);
@@ -168,21 +208,28 @@ bool framLoadNodeConfig() {
 }
 
 bool framSaveNodeConfig() {
-  if (!framHealthy) return false;
   nodeCfg.magic = FRAM_MAGIC;
   nodeCfg.crc = calcBufferCRC((const uint8_t*)&nodeCfg, sizeof(NodeConfigBlock) - 2);
   return (framWriteBytes(FRAM_CONFIG_ADDR, (const uint8_t*)&nodeCfg, sizeof(NodeConfigBlock)) == 0);
 }
 
 void framFormatSessionOnly() {
-  DBG_PRINTLN("\n[FFRST] Formatujem relaciu a Persistence (vlastne kluce a GPS ostanu zachovane)...");
   uint8_t zeros[64];
   memset(zeros, 0x00, sizeof(zeros));
-  for (uint32_t addr = 0; addr < FRAM_CONFIG_ADDR; addr += sizeof(zeros)) {
+#ifdef FFRST_WIPE_DEVNONCE
+  // Pôvodné správanie: zmaže aj slot #63 (DevNonce) -> LNS (LoRaWAN 1.0.4+) môže odmietnuť join
+  DBG_PRINTLN("\n[FFRST] Formatujem relaciu a Persistence (vlastne kluce a GPS ostanu zachovane)...");
+  const uint32_t endAddr = FRAM_CONFIG_ADDR;
+  memset(persistBuf, 0x00, sizeof(persistBuf));
+#else
+  // [AUDIT S4] Slot #63 (DevNonce/Persistence) zostáva zachovaný
+  DBG_PRINTLN("\n[FFRST] Formatujem relaciu (DevNonce, vlastne kluce a GPS ostanu zachovane)...");
+  const uint32_t endAddr = (uint32_t)FRAM_PERSIST_SLOT * FRAM_SLOT_SIZE;
+#endif
+  for (uint32_t addr = 0; addr < endAddr; addr += sizeof(zeros)) {
     framWriteBytes((uint16_t)addr, zeros, sizeof(zeros));
     watchdog_update();
   }
-  memset(persistBuf, 0x00, sizeof(persistBuf));
   memset(sessBuf, 0x00, sizeof(sessBuf));
   currentSeq = 0;
   framHasValidData = false;
@@ -190,7 +237,9 @@ void framFormatSessionOnly() {
 }
 // Uloženie Persistence bufferu (DevNonce, join parametre) do vyhradeného slotu #63
 void framWritePersist() {
-  if (!framHealthy) return;
+  // [AUDIT K3] Blokujeme len ak sa slot #63 pri štarte nepodarilo prečítať
+  // (inak by sa nulový DevNonce zapísal cez platný)
+  if (!framPersistReadOk) return;
   PersistSlot ps;
   memcpy(ps.persistBuf, persistBuf, sizeof(persistBuf));
   ps.magic = FRAM_MAGIC;
@@ -202,6 +251,7 @@ void framWritePersist() {
     lastErrorCode = 0x10;
     DBG_PRINTF("[FRAM CHYBA] Zapis Persistence zlyhal (err=%u)\n", err);
   } else {
+    framHealthy = true;
     DBG_PRINTLN("[FRAM] Persistence buffer (DevNonce) ulozeny do slotu #63");
   }
 }
@@ -210,9 +260,11 @@ bool framReadPersist() {
   PersistSlot ps;
   if (!framReadBytes(FRAM_PERSIST_SLOT * FRAM_SLOT_SIZE, (uint8_t*)&ps, sizeof(PersistSlot))) {
     framHealthy = false;
+    framPersistReadOk = false;
     lastErrorCode = 0x10;
     return false;
   }
+  framPersistReadOk = true;
   if (ps.magic == FRAM_MAGIC && ps.crc == calcBufferCRC((const uint8_t*)&ps, sizeof(PersistSlot) - 2)) {
     memcpy(persistBuf, ps.persistBuf, sizeof(persistBuf));
     DBG_PRINTLN("[FRAM] Platny Persistence buffer nacitany zo slotu #63");
@@ -247,7 +299,11 @@ bool framLoadLatest(uint8_t& outRelays) {
   for (uint16_t slotIdx = 0; slotIdx < FRAM_RING_SLOTS; slotIdx++) {
     if (!framReadBytes(slotIdx * FRAM_SLOT_SIZE, (uint8_t*)&s, sizeof(FramSlot))) {
       framHealthy = false;
+      framRingScanOk = false;
       lastErrorCode = 0x10;
+      // [AUDIT S1] Neúplné prehľadávanie -> sessBuf môže obsahovať starú reláciu. Zahodiť!
+      memset(sessBuf, 0x00, sizeof(sessBuf));
+      outRelays = 0x00;
       return false;
     }
     if (s.magic == FRAM_MAGIC && s.crc == calcBufferCRC((const uint8_t*)&s, sizeof(FramSlot) - 2)) {
@@ -263,6 +319,7 @@ bool framLoadLatest(uint8_t& outRelays) {
   }
 
   framHealthy = true;
+  framRingScanOk = true;
   if (!found) {
     DBG_PRINTLN("[FRAM] Prazdna pamät -> cisty start od seq=0, Kolo=0 (PARNE)");
     memset(sessBuf, 0x00, sizeof(sessBuf));
@@ -278,7 +335,8 @@ bool framLoadLatest(uint8_t& outRelays) {
   for (uint8_t offset = 1; offset <= 3; offset++) {
     uint16_t checkSlot = (bestSlot + offset) % FRAM_RING_SLOTS;
     FramSlot sNext;
-    framReadBytes(checkSlot * FRAM_SLOT_SIZE, (uint8_t*)&sNext, sizeof(FramSlot));
+    // [AUDIT N3] Pri chybe čítania nevyhodnocovať neinicializovaný buffer
+    if (!framReadBytes(checkSlot * FRAM_SLOT_SIZE, (uint8_t*)&sNext, sizeof(FramSlot))) break;
 
     bool isZero = (sNext.magic == 0x00 && sNext.crc == 0x0000);
     bool isValidOtherRound = (sNext.magic == FRAM_MAGIC && sNext.crc == calcBufferCRC((const uint8_t*)&sNext, sizeof(FramSlot) - 2) && sNext.roundParity != bestParity);
@@ -295,6 +353,8 @@ bool framLoadLatest(uint8_t& outRelays) {
 
   currentSlotIndex = (bestSlot + corruptedAfter) % FRAM_RING_SLOTS;
   currentParity = bestParity;
+  // [AUDIT N2] Ak poškodené sloty presiahli slot #62, kolo (parita) sa už prepnulo
+  if ((uint16_t)(bestSlot + corruptedAfter) >= FRAM_RING_SLOTS) currentParity = !bestParity;
   currentSeq = bestSeq + corruptedAfter;
   framCorruptedSlots = corruptedAfter;
   framHasValidData = true;
@@ -303,7 +363,9 @@ bool framLoadLatest(uint8_t& outRelays) {
 }
 
 void framSaveNext(uint8_t relayMask) {
-  if (!framHealthy) return;
+  // [AUDIT K3] Blokujeme iba ak kruhový buffer nebol pri štarte prečítaný (riziko prepísania
+  // novších dát nižším seq). Prechodná I2C chyba už neblokuje.
+  if (!framRingScanOk) return;
 
   uint16_t nextSlot = 0;
   uint8_t nextParity = 0;
@@ -358,6 +420,7 @@ void framSaveNext(uint8_t relayMask) {
   currentSlotIndex = nextSlot;
   currentParity = nextParity;
   framHasValidData = true;
+  framHealthy = true;  // [AUDIT K3] Zotavenie po prechodnej chybe
   DBG_PRINTF("[FRAM] Ulozene do slotu #%u (seq=%lu, Kolo=%u [%s], FCntUp=%lu, Rele=0x%02X)\n",
              nextSlot, (unsigned long)currentSeq, nextParity,
              nextParity == 0 ? "PARNE" : "NEPARNE",

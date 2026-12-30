@@ -9,6 +9,12 @@ class CustomLoRaWANNode : public LoRaWANNode {
     void bumpFCntUp(uint32_t delta) {
       this->fCntUp += delta;
     }
+    // [AUDIT K2/S2] RadioLib 8.0.0 volá saveSessionBuffer() iba po uplinku/joine.
+    // Po Class C downlinku (nové NFCntDown/AFCntDown) a po posune FCntUp ho voláme ručne,
+    // aby sa do sessBuf (callback storeS) dostali aktuálne počítadlá.
+    void forceSaveSession() {
+      if (this->isActivated()) this->saveSessionBuffer();
+    }
 };
 CustomLoRaWANNode node(&radio, &customEU868);
 ModbusMaster meter;
@@ -113,7 +119,7 @@ void printProvisioningQR(bool isOtaa) {
   Serial.println("\n--- PROVISIONING QR DATA (ON-DEMAND) ---");
   if (isOtaa) {
     Serial.printf("{\"mode\":\"OTAA\",\"deveui\":\"%016llX\",\"joineui\":\"%016llX\",\"appkey\":\"%s\"}\n",
-                  (unsigned long long)derivedDevEUI, (unsigned long long)LORAWAN_JOIN_EUI, otaaHex);
+                  (unsigned long long)derivedDevEUI, (unsigned long long)activeJoinEUI, otaaHex);  // [AUDIT N7] skutočne použitý JoinEUI
   } else {
     Serial.printf("{\"mode\":\"ABP\",\"deveui\":\"%016llX\",\"devaddr\":\"%08lX\",\"nwkskey\":\"%s\",\"appskey\":\"%s\"}\n",
                   (unsigned long long)derivedDevEUI, (unsigned long)derivedDevAddr, nwkHex, appHex);

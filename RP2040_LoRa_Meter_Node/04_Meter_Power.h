@@ -1,6 +1,9 @@
 // ============================================================================
 // ZÁLOŽKA 04: DIAGNOSTIKA NAPÁJANIA (GP27) A ČÍTANIE RS485 MODBUS ZARIADENIA
 // ============================================================================
+// [AUDIT S3] Obsluha Class C downlinku medzi blokujúcimi Modbus transakciami (definované v záložke 05)
+void pollClassCDownlink();
+
 float measureVsysFiltered(uint8_t samples = 32, bool returnMin = true) {
   float min1 = 99.0f, min2 = 99.0f;
   float sum  = 0.0f;
@@ -68,10 +71,12 @@ bool readMeterData(float& outKwh, float& outPowerW, float& outCosPhi, uint8_t& o
 
   outPowerW = 0.0f;
   outCosPhi = 1.0f;
+  pollClassCDownlink();
   if (meter.readInputRegisters(MODBUS_REG_POWER, 2) == meter.ku8MBSuccess) {
     float p = decodeModbusFloat32(meter.getResponseBuffer(0), meter.getResponseBuffer(1));
     if (!isnan(p) && !isinf(p)) outPowerW = p;
   }
+  pollClassCDownlink();
   if (meter.readInputRegisters(MODBUS_REG_COSPHI, 2) == meter.ku8MBSuccess) {
     float c = decodeModbusFloat32(meter.getResponseBuffer(0), meter.getResponseBuffer(1));
     if (!isnan(c) && !isinf(c) && c >= -1.0f && c <= 1.0f) outCosPhi = c;
